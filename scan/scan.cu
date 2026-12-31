@@ -27,6 +27,30 @@ static inline int nextPow2(int n) {
     return n;
 }
 
+// Both sweep kernels use one thread per iteration of the inner parallel
+// loop, so a level with `tasks` independent pairs launches only `tasks`
+// useful threads. Thread i owns the block of length 2 * half that starts
+// at i * 2 * half, so no two threads touch the same element.
+__global__ void upsweep_kernel(int* data, int half, int tasks) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tasks)
+        return;
+
+    int base = i * 2 * half;
+    data[base + 2 * half - 1] += data[base + half - 1];
+}
+
+__global__ void downsweep_kernel(int* data, int half, int tasks) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tasks)
+        return;
+
+    int base = i * 2 * half;
+    int left = data[base + half - 1];
+    data[base + half - 1] = data[base + 2 * half - 1];
+    data[base + 2 * half - 1] += left;
+}
+
 // exclusive_scan --
 //
 // Implementation of an exclusive scan on global memory array `input`,
@@ -45,16 +69,29 @@ static inline int nextPow2(int n) {
 void exclusive_scan(int* input, int N, int* result)
 {
 
-    // CS149 TODO:
-    //
-    // Implement your exclusive scan implementation here.  Keep in
-    // mind that although the arguments to this function are device
-    // allocated arrays, this is a function that is running in a thread
-    // on the CPU.  Your implementation will need to make multiple calls
-    // to CUDA kernel functions (that you must write) to implement the
-    // scan.
+    // Work-efficient scan (upsweep then downsweep), done in place on
+    // `result`, which the caller has already filled with the input. The
+    // buffers hold nextPow2(N) elements, so the tree is always complete.
+    // O(N) total work, O(log N) kernel launches, no extra memory.
+    const int length = nextPow2(N);
 
+    // Launches on the default stream run in order, so each level sees the
+    // previous level's writes without an explicit synchronize.
+    for (int half = 1; half <= length / 2; half *= 2) {
+        int tasks = length / (2 * half);
+        int blocks = (tasks + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        upsweep_kernel<<<blocks, THREADS_PER_BLOCK>>>(result, half, tasks);
+    }
 
+    // The root holds the total; replace it with the identity.
+    const int zero = 0;
+    cudaMemcpy(result + length - 1, &zero, sizeof(int), cudaMemcpyHostToDevice);
+
+    for (int half = length / 2; half >= 1; half /= 2) {
+        int tasks = length / (2 * half);
+        int blocks = (tasks + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        downsweep_kernel<<<blocks, THREADS_PER_BLOCK>>>(result, half, tasks);
+    }
 }
 
 
