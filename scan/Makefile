@@ -1,5 +1,8 @@
 EXECUTABLE := cudaScan
 
+# Root of the CUDA toolkit, derived from nvcc. Override with make CUDA_HOME=...
+CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which nvcc))
+
 CU_FILES   := scan.cu
 
 CU_DEPS    :=
@@ -22,7 +25,7 @@ endif
 
 OBJDIR=objs
 CXXFLAGS=-O3 -Wall
-LDFLAGS=-L/usr/local/cuda/lib64/ -lcudart
+LDFLAGS=-L$(CUDA_HOME)/lib64/ -lcudart
 NVCC=nvcc
 NVCCFLAGS=-O3 -m64
 

@@ -1,4 +1,7 @@
 
+
+# Root of the CUDA toolkit, derived from nvcc. Override with make CUDA_HOME=...
+CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which nvcc))
 EXECUTABLE := cudaSaxpy
 
 CU_FILES   := saxpy.cu
@@ -23,7 +26,7 @@ ifeq ($(ARCH), Darwin)
 LDFLAGS=-L/usr/local/depot/cuda-8.0/lib/ -lcudart
 else
 # Building on Linux
-LDFLAGS=-L/usr/local/cuda/lib64/ -lcudart
+LDFLAGS=-L$(CUDA_HOME)/lib64/ -lcudart
 endif
 NVCC=nvcc
 NVCCFLAGS=-O3 -m64

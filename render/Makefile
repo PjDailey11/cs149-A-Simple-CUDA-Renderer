@@ -1,4 +1,7 @@
 
+
+# Root of the CUDA toolkit, derived from nvcc. Override with make CUDA_HOME=...
+CUDA_HOME ?= $(patsubst %/bin/nvcc,%,$(shell which nvcc))
 EXECUTABLE := render
 
 CU_FILES   := cudaRenderer.cu benchmark.cu
@@ -35,7 +38,7 @@ ifneq ($(wildcard /opt/cuda-8.0/.*),)
 LDFLAGS=-L/opt/cuda-8.0/lib64/ -lcudart
 else
 # GHC
-LDFLAGS=-L/usr/local/cuda/lib64/ -lcudart
+LDFLAGS=-L$(CUDA_HOME)/lib64/ -lcudart
 endif
 
 LDLIBS  := $(addprefix -l, $(LIBS))

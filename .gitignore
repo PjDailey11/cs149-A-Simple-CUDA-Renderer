@@ -1,0 +1,7 @@
+objs/
+logs/
+*.ppm
+/saxpy/cudaSaxpy
+/scan/cudaScan
+/render/render
+.vscode/
