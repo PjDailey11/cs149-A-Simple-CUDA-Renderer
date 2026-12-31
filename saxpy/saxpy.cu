@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -31,6 +32,15 @@ saxpy_kernel(int N, float alpha, float* x, float* y, float* result) {
        result[index] = alpha * x[index] + y[index];
 }
 
+
+// Report a failed CUDA runtime call with its location and stop.
+#define checkCuda(call) checkCudaError((call), __FILE__, __LINE__)
+static void checkCudaError(cudaError_t code, const char* file, int line) {
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA error: %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        exit(EXIT_FAILURE);
+    }
+}
 
 // saxpyCuda --
 //
@@ -66,31 +76,34 @@ void saxpyCuda(int N, float alpha, float* xarray, float* yarray, float* resultar
     float* device_y = nullptr;
     float* device_result = nullptr;
     
-    //
-    // CS149 TODO: allocate device memory buffers on the GPU using cudaMalloc.
-    //
-    // We highly recommend taking a look at NVIDIA's
-    // tutorial, which clearly walks you through the few lines of code
-    // you need to write for this part of the assignment:
-    //
-    // https://devblogs.nvidia.com/easy-introduction-cuda-c-and-c/
-    //
-        
+    // Allocate device buffers. Allocation is kept outside both timed
+    // regions so the timings reflect transfer and compute only.
+    const size_t arrayBytes = sizeof(float) * N;
+    checkCuda(cudaMalloc(&device_x, arrayBytes));
+    checkCuda(cudaMalloc(&device_y, arrayBytes));
+    checkCuda(cudaMalloc(&device_result, arrayBytes));
+
     // start timing after allocation of device memory
     double startTime = CycleTimer::currentSeconds();
 
-    //
-    // CS149 TODO: copy input arrays to the GPU using cudaMemcpy
-    //
+    // cudaMemcpy from pageable host memory returns only once the source
+    // buffer has been consumed, so no extra synchronization is needed.
+    checkCuda(cudaMemcpy(device_x, xarray, arrayBytes, cudaMemcpyHostToDevice));
+    checkCuda(cudaMemcpy(device_y, yarray, arrayBytes, cudaMemcpyHostToDevice));
+    checkCuda(cudaDeviceSynchronize());
+
+    double kernelStartTime = CycleTimer::currentSeconds();
 
    
     // run CUDA kernel. (notice the <<< >>> brackets indicating a CUDA
     // kernel launch) Execution on the GPU occurs here.
     saxpy_kernel<<<blocks, threadsPerBlock>>>(N, alpha, device_x, device_y, device_result);
 
-    //
-    // CS149 TODO: copy result from GPU back to CPU using cudaMemcpy
-    //
+    // Kernel launches are asynchronous: wait before reading the clock.
+    checkCuda(cudaDeviceSynchronize());
+    double kernelEndTime = CycleTimer::currentSeconds();
+
+    checkCuda(cudaMemcpy(resultarray, device_result, arrayBytes, cudaMemcpyDeviceToHost));
 
     
     // end timing after result has been copied back into host memory
@@ -105,9 +118,12 @@ void saxpyCuda(int N, float alpha, float* xarray, float* yarray, float* resultar
     double overallDuration = endTime - startTime;
     printf("Effective BW by CUDA saxpy: %.3f ms\t\t[%.3f GB/s]\n", 1000.f * overallDuration, GBPerSec(totalBytes, overallDuration));
 
-    //
-    // CS149 TODO: free memory buffers on the GPU using cudaFree
-    //
+    double kernelDuration = kernelEndTime - kernelStartTime;
+    printf("Kernel only CUDA saxpy:     %.3f ms\t\t[%.3f GB/s]\n", 1000.f * kernelDuration, GBPerSec(totalBytes, kernelDuration));
+
+    checkCuda(cudaFree(device_x));
+    checkCuda(cudaFree(device_y));
+    checkCuda(cudaFree(device_result));
     
 }
 
