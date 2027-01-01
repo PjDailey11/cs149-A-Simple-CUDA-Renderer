@@ -178,6 +178,27 @@ double cudaScanThrust(int* inarray, int* end, int* resultarray) {
 }
 
 
+// flags[i] = 1 where input[i] == input[i + 1].  The last element has no
+// neighbour, so it is always 0.
+__global__ void flag_repeats_kernel(const int* input, int length, int* flags) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= length)
+        return;
+
+    flags[i] = (i + 1 < length && input[i] == input[i + 1]) ? 1 : 0;
+}
+
+// The scan of the flags gives each repeat its slot in the output, so
+// every writing thread has a distinct destination.
+__global__ void scatter_repeats_kernel(const int* input, const int* slots, int length, int* output) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i + 1 >= length)
+        return;
+
+    if (input[i] == input[i + 1])
+        output[slots[i]] = i;
+}
+
 // find_repeats --
 //
 // Given an array of integers `device_input`, returns an array of all
@@ -186,19 +207,29 @@ double cudaScanThrust(int* inarray, int* end, int* resultarray) {
 // Returns the total number of pairs found
 int find_repeats(int* device_input, int length, int* device_output) {
 
-    // CS149 TODO:
-    //
-    // Implement this function. You will probably want to
-    // make use of one or more calls to exclusive_scan(), as well as
-    // additional CUDA kernel launches.
-    //    
-    // Note: As in the scan code, the calling code ensures that
-    // allocated arrays are a power of 2 in size, so you can use your
-    // exclusive_scan function with them. However, your implementation
-    // must ensure that the results of find_repeats are correct given
-    // the actual array length.
+    // Flag, scan, scatter: O(length) work and O(log length) kernel
+    // launches, using one temporary int array.
+    if (length < 2)
+        return 0;
 
-    return 0; 
+    int* slots = nullptr;
+    cudaMalloc(&slots, sizeof(int) * nextPow2(length));
+
+    int blocks = (length + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+    flag_repeats_kernel<<<blocks, THREADS_PER_BLOCK>>>(device_input, length, slots);
+
+    // in place: flags become output slots
+    exclusive_scan(slots, length, slots);
+
+    // The last flag is 0, so the last scanned value is the total count.
+    int count = 0;
+    cudaMemcpy(&count, slots + length - 1, sizeof(int), cudaMemcpyDeviceToHost);
+
+    scatter_repeats_kernel<<<blocks, THREADS_PER_BLOCK>>>(device_input, slots, length, device_output);
+    cudaDeviceSynchronize();
+
+    cudaFree(slots);
+    return count;
 }
 
 
