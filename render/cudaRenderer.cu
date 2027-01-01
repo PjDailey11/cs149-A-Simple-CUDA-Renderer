@@ -42,9 +42,14 @@ struct GlobalConstants {
 
 // Side length, in pixels, of a screen tile.  One thread block renders
 // one tile, so the block has TILE_SIZE * TILE_SIZE threads.
+#ifndef TILE_SIZE
 #define TILE_SIZE 16
+#endif
 
 #define BINNING_THREADS_PER_BLOCK 256
+
+// Scenes with at most this many circles skip binning.
+#define DIRECT_RENDER_MAX_CIRCLES 16
 
 // Report a failed CUDA runtime call with its location and stop.
 #define checkCuda(call) checkCudaError((call), __FILE__, __LINE__)
@@ -477,6 +482,43 @@ __global__ void kernelEmitPairs(const int* offsets, int tilesX, int* pairTile, i
     }
 }
 
+// kernelRenderPixels -- (CUDA device code)
+//
+// Used for scenes with only a few circles, where building tile lists
+// costs more than it saves.  It walks every circle in input order
+// and blends the ones that cover the pixel.  Ordering holds because a
+// single thread applies all updates to its pixel sequentially, and
+// atomicity holds because no other thread touches that pixel.
+__global__ void kernelRenderPixels() {
+
+    int pixelX = blockIdx.x * blockDim.x + threadIdx.x;
+    int pixelY = blockIdx.y * blockDim.y + threadIdx.y;
+
+    int width = cuConstRendererParams.imageWidth;
+    int height = cuConstRendererParams.imageHeight;
+
+    if (pixelX >= width || pixelY >= height)
+        return;
+
+    // Multiply by the reciprocal, as the reference renderer does.  A
+    // division rounds differently at sizes such as 768 and changes which
+    // pixels fall exactly on a circle's edge.
+    float invWidth = 1.f / width;
+    float invHeight = 1.f / height;
+    float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
+                                         invHeight * (static_cast<float>(pixelY) + 0.5f));
+
+    float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * width + pixelX)]);
+    float4 color = *imgPtr;
+
+    for (int index = 0; index < cuConstRendererParams.numCircles; index++) {
+        float3 p = *(float3*)(&cuConstRendererParams.position[3 * index]);
+        shadePixel(index, pixelCenterNorm, p, color);
+    }
+
+    *imgPtr = color;
+}
+
 // kernelRenderTiles -- (CUDA device code)
 //
 // One block per tile, one thread per pixel.  Each thread walks only the
@@ -624,11 +666,11 @@ CudaRenderer::setup() {
     // See the CUDA Programmer's Guide for descriptions of
     // cudaMalloc and cudaMemcpy
 
-    cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles);
-    cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height);
+    checkCuda(cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles));
+    checkCuda(cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles));
+    checkCuda(cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles));
+    checkCuda(cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles));
+    checkCuda(cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height));
 
     cudaMemcpy(cudaDevicePosition, position, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
     cudaMemcpy(cudaDeviceVelocity, velocity, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
@@ -800,6 +842,15 @@ CudaRenderer::binCircles() {
 
 void
 CudaRenderer::render() {
+
+    if (numCircles <= DIRECT_RENDER_MAX_CIRCLES) {
+        dim3 pixelBlock(16, 16);
+        dim3 pixelGrid((image->width + pixelBlock.x - 1) / pixelBlock.x,
+                       (image->height + pixelBlock.y - 1) / pixelBlock.y);
+        kernelRenderPixels<<<pixelGrid, pixelBlock>>>();
+        checkCuda(cudaDeviceSynchronize());
+        return;
+    }
 
     binCircles();
 

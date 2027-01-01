@@ -71,3 +71,6 @@ $(OBJDIR)/%.o: %.cpp
 
 $(OBJDIR)/%.o: %.cu
 		$(NVCC) $< $(NVCCFLAGS) -c -o $@
+
+# Rebuild objects when any header or included CUDA source changes.
+$(OBJS): $(wildcard *.h) $(wildcard *.cu_inl)
