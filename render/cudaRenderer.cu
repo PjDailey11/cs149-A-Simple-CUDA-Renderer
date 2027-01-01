@@ -477,13 +477,12 @@ __global__ void kernelEmitPairs(const int* offsets, int tilesX, int* pairTile, i
     }
 }
 
-// kernelRenderPixels -- (CUDA device code)
+// kernelRenderTiles -- (CUDA device code)
 //
-// Each thread renders one pixel.  It walks every circle in input order
-// and blends the ones that cover the pixel.  Ordering holds because a
-// single thread applies all updates to its pixel sequentially, and
-// atomicity holds because no other thread touches that pixel.
-__global__ void kernelRenderPixels() {
+// One block per tile, one thread per pixel.  Each thread walks only the
+// circles binned to its tile, still in input order, and writes its
+// pixel once.
+__global__ void kernelRenderTiles(const int* tileStart, const int* pairCircle) {
 
     int pixelX = blockIdx.x * blockDim.x + threadIdx.x;
     int pixelY = blockIdx.y * blockDim.y + threadIdx.y;
@@ -492,6 +491,12 @@ __global__ void kernelRenderPixels() {
     int height = cuConstRendererParams.imageHeight;
 
     if (pixelX >= width || pixelY >= height)
+        return;
+
+    int tile = blockIdx.y * gridDim.x + blockIdx.x;
+    int begin = tileStart[tile];
+    int end = tileStart[tile + 1];
+    if (begin == end)
         return;
 
     // Multiply by the reciprocal, as the reference renderer does.  A
@@ -505,7 +510,8 @@ __global__ void kernelRenderPixels() {
     float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * width + pixelX)]);
     float4 color = *imgPtr;
 
-    for (int index = 0; index < cuConstRendererParams.numCircles; index++) {
+    for (int i = begin; i < end; i++) {
+        int index = pairCircle[i];
         float3 p = *(float3*)(&cuConstRendererParams.position[3 * index]);
         shadePixel(index, pixelCenterNorm, p, color);
     }
@@ -795,12 +801,11 @@ CudaRenderer::binCircles() {
 void
 CudaRenderer::render() {
 
-    // The tile lists are built here but not consumed yet.
     binCircles();
 
-    dim3 blockDim(16, 16);
+    dim3 blockDim(TILE_SIZE, TILE_SIZE);
     dim3 gridDim(tilesX, tilesY);
 
-    kernelRenderPixels<<<gridDim, blockDim>>>();
+    kernelRenderTiles<<<gridDim, blockDim>>>(cudaDeviceTileStart, cudaDevicePairCircle);
     checkCuda(cudaDeviceSynchronize());
 }
