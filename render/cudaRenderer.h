@@ -20,6 +20,18 @@ class CudaRenderer : public CircleRenderer {
   float* cudaDeviceRadius;
   float* cudaDeviceImageData;
 
+  // screen tiles and the per-tile circle lists
+  int tilesX;
+  int tilesY;
+  int pairCapacity;
+  int* cudaDeviceCircleOffsets;
+  int* cudaDeviceTileStart;
+  int* cudaDevicePairTile;
+  int* cudaDevicePairCircle;
+
+  void reservePairs(int count);
+  int binCircles();
+
  public:
   CudaRenderer();
   virtual ~CudaRenderer();

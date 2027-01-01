@@ -2,11 +2,18 @@
 #include <algorithm>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <vector>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <driver_functions.h>
+
+#include <thrust/binary_search.h>
+#include <thrust/execution_policy.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
 
 #include "cudaRenderer.h"
 #include "image.h"
@@ -33,6 +40,21 @@ struct GlobalConstants {
     float* imageData;
 };
 
+// Side length, in pixels, of a screen tile.  One thread block renders
+// one tile, so the block has TILE_SIZE * TILE_SIZE threads.
+#define TILE_SIZE 16
+
+#define BINNING_THREADS_PER_BLOCK 256
+
+// Report a failed CUDA runtime call with its location and stop.
+#define checkCuda(call) checkCudaError((call), __FILE__, __LINE__)
+static void checkCudaError(cudaError_t code, const char* file, int line) {
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA error: %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        exit(EXIT_FAILURE);
+    }
+}
+
 // Global variable that is in scope, but read-only, for all cuda
 // kernels.  The __constant__ modifier designates this variable will
 // be stored in special "constant" memory on the GPU. (we didn't talk
@@ -55,6 +77,7 @@ __constant__ float  cuConstColorRamp[COLOR_MAP_SIZE][3];
 // file simpler and to seperate code that should not be modified
 #include "noiseCuda.cu_inl"
 #include "lookupColor.cu_inl"
+#include "circleBoxTest.cu_inl"
 
 
 // kernelClearImageSnowflake -- (CUDA device code)
@@ -370,6 +393,90 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4& color) {
     color.w = alpha + color.w;
 }
 
+// Inclusive range of tiles overlapped by a circle's bounding box.  The
+// range is empty (min > max) when the circle is entirely off screen.
+struct TileRange {
+    int minX, maxX, minY, maxY;
+};
+
+__device__ __inline__ TileRange circleTileRange(float3 p, float rad) {
+    int width = cuConstRendererParams.imageWidth;
+    int height = cuConstRendererParams.imageHeight;
+
+    int minX = static_cast<int>(floorf((p.x - rad) * width));
+    int maxX = static_cast<int>(ceilf((p.x + rad) * width));
+    int minY = static_cast<int>(floorf((p.y - rad) * height));
+    int maxY = static_cast<int>(ceilf((p.y + rad) * height));
+
+    TileRange range = { 0, -1, 0, -1 };
+    if (maxX < 0 || maxY < 0 || minX >= width || minY >= height)
+        return range;
+
+    range.minX = max(minX, 0) / TILE_SIZE;
+    range.maxX = min(maxX, width - 1) / TILE_SIZE;
+    range.minY = max(minY, 0) / TILE_SIZE;
+    range.maxY = min(maxY, height - 1) / TILE_SIZE;
+    return range;
+}
+
+__device__ __inline__ bool circleTouchesTile(float3 p, float rad, int tileX, int tileY) {
+    float invWidth = 1.f / cuConstRendererParams.imageWidth;
+    float invHeight = 1.f / cuConstRendererParams.imageHeight;
+
+    return circleInBox(p.x, p.y, rad,
+                       tileX * TILE_SIZE * invWidth, (tileX + 1) * TILE_SIZE * invWidth,
+                       (tileY + 1) * TILE_SIZE * invHeight, tileY * TILE_SIZE * invHeight);
+}
+
+// kernelCountTiles -- (CUDA device code)
+//
+// One thread per circle: count the tiles the circle touches.
+__global__ void kernelCountTiles(int* counts) {
+
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= cuConstRendererParams.numCircles)
+        return;
+
+    float3 p = *(float3*)(&cuConstRendererParams.position[3 * index]);
+    float rad = cuConstRendererParams.radius[index];
+    TileRange range = circleTileRange(p, rad);
+
+    int count = 0;
+    for (int tileY = range.minY; tileY <= range.maxY; tileY++)
+        for (int tileX = range.minX; tileX <= range.maxX; tileX++)
+            if (circleTouchesTile(p, rad, tileX, tileY))
+                count++;
+
+    counts[index] = count;
+}
+
+// kernelEmitPairs -- (CUDA device code)
+//
+// One thread per circle: write its (tile, circle) pairs starting at the
+// circle's offset.  Offsets grow with the circle index, so the pair
+// list is in circle input order.
+__global__ void kernelEmitPairs(const int* offsets, int tilesX, int* pairTile, int* pairCircle) {
+
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= cuConstRendererParams.numCircles)
+        return;
+
+    float3 p = *(float3*)(&cuConstRendererParams.position[3 * index]);
+    float rad = cuConstRendererParams.radius[index];
+    TileRange range = circleTileRange(p, rad);
+
+    int out = offsets[index];
+    for (int tileY = range.minY; tileY <= range.maxY; tileY++) {
+        for (int tileX = range.minX; tileX <= range.maxX; tileX++) {
+            if (circleTouchesTile(p, rad, tileX, tileY)) {
+                pairTile[out] = tileY * tilesX + tileX;
+                pairCircle[out] = index;
+                out++;
+            }
+        }
+    }
+}
+
 // kernelRenderPixels -- (CUDA device code)
 //
 // Each thread renders one pixel.  It walks every circle in input order
@@ -423,6 +530,14 @@ CudaRenderer::CudaRenderer() {
     cudaDeviceColor = NULL;
     cudaDeviceRadius = NULL;
     cudaDeviceImageData = NULL;
+
+    tilesX = 0;
+    tilesY = 0;
+    pairCapacity = 0;
+    cudaDeviceCircleOffsets = NULL;
+    cudaDeviceTileStart = NULL;
+    cudaDevicePairTile = NULL;
+    cudaDevicePairCircle = NULL;
 }
 
 CudaRenderer::~CudaRenderer() {
@@ -444,6 +559,10 @@ CudaRenderer::~CudaRenderer() {
         cudaFree(cudaDeviceColor);
         cudaFree(cudaDeviceRadius);
         cudaFree(cudaDeviceImageData);
+        cudaFree(cudaDeviceCircleOffsets);
+        cudaFree(cudaDeviceTileStart);
+        cudaFree(cudaDevicePairTile);
+        cudaFree(cudaDevicePairCircle);
     }
 }
 
@@ -509,6 +628,13 @@ CudaRenderer::setup() {
     cudaMemcpy(cudaDeviceVelocity, velocity, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
     cudaMemcpy(cudaDeviceColor, color, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
     cudaMemcpy(cudaDeviceRadius, radius, sizeof(float) * numCircles, cudaMemcpyHostToDevice);
+
+    // Binning buffers.  The pair lists are sized on first render, once
+    // the number of (tile, circle) overlaps is known.
+    tilesX = (image->width + TILE_SIZE - 1) / TILE_SIZE;
+    tilesY = (image->height + TILE_SIZE - 1) / TILE_SIZE;
+    checkCuda(cudaMalloc(&cudaDeviceCircleOffsets, sizeof(int) * (numCircles + 1)));
+    checkCuda(cudaMalloc(&cudaDeviceTileStart, sizeof(int) * (tilesX * tilesY + 1)));
 
     // Initialize parameters in constant memory.  We didn't talk about
     // constant memory in class, but the use of read-only constant
@@ -612,13 +738,69 @@ CudaRenderer::advanceAnimation() {
     cudaDeviceSynchronize();
 }
 
+// reservePairs --
+//
+// Make room for at least `count` (tile, circle) pairs.  Grows with some
+// headroom so animated scenes do not reallocate every frame.
+void
+CudaRenderer::reservePairs(int count) {
+    if (count <= pairCapacity)
+        return;
+
+    checkCuda(cudaFree(cudaDevicePairTile));
+    checkCuda(cudaFree(cudaDevicePairCircle));
+    pairCapacity = count + count / 4;
+    checkCuda(cudaMalloc(&cudaDevicePairTile, sizeof(int) * pairCapacity));
+    checkCuda(cudaMalloc(&cudaDevicePairCircle, sizeof(int) * pairCapacity));
+}
+
+// binCircles --
+//
+// Build, for every tile, the list of circles that touch it, in circle
+// input order.  On return the circles of tile t are
+// pairCircle[tileStart[t] .. tileStart[t + 1]).  Returns the number of
+// (tile, circle) pairs.
+int
+CudaRenderer::binCircles() {
+
+    int blocks = (numCircles + BINNING_THREADS_PER_BLOCK - 1) / BINNING_THREADS_PER_BLOCK;
+
+    // count, then scan the counts into each circle's output offset.  The
+    // extra trailing element receives the total.
+    checkCuda(cudaMemset(cudaDeviceCircleOffsets, 0, sizeof(int) * (numCircles + 1)));
+    kernelCountTiles<<<blocks, BINNING_THREADS_PER_BLOCK>>>(cudaDeviceCircleOffsets);
+    thrust::exclusive_scan(thrust::device, cudaDeviceCircleOffsets,
+                           cudaDeviceCircleOffsets + numCircles + 1, cudaDeviceCircleOffsets);
+
+    int total = 0;
+    checkCuda(cudaMemcpy(&total, cudaDeviceCircleOffsets + numCircles, sizeof(int),
+                         cudaMemcpyDeviceToHost));
+    reservePairs(total);
+
+    kernelEmitPairs<<<blocks, BINNING_THREADS_PER_BLOCK>>>(
+        cudaDeviceCircleOffsets, tilesX, cudaDevicePairTile, cudaDevicePairCircle);
+
+    // A stable sort groups the pairs by tile and keeps circle order
+    // inside each tile, which is what makes blending order correct.
+    thrust::stable_sort_by_key(thrust::device, cudaDevicePairTile,
+                               cudaDevicePairTile + total, cudaDevicePairCircle);
+
+    thrust::lower_bound(thrust::device, cudaDevicePairTile, cudaDevicePairTile + total,
+                        thrust::counting_iterator<int>(0),
+                        thrust::counting_iterator<int>(tilesX * tilesY + 1),
+                        cudaDeviceTileStart);
+    return total;
+}
+
 void
 CudaRenderer::render() {
 
+    // The tile lists are built here but not consumed yet.
+    binCircles();
+
     dim3 blockDim(16, 16);
-    dim3 gridDim((image->width + blockDim.x - 1) / blockDim.x,
-                 (image->height + blockDim.y - 1) / blockDim.y);
+    dim3 gridDim(tilesX, tilesY);
 
     kernelRenderPixels<<<gridDim, blockDim>>>();
-    cudaDeviceSynchronize();
+    checkCuda(cudaDeviceSynchronize());
 }
