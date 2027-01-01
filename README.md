@@ -1,3 +1,23 @@
+# CS149 asst3 solution: tiled CUDA circle renderer
+
+Self-study solution to the Stanford assignment below. The GPU bins circles into 16 x 16 tiles and renders one tile per thread block, blending in input order. On an RTX 3060 Ti it scores 71 / 72 on the renderer checker and full marks on the scan and `find_repeats` checkers.
+
+**Design, measurements and scores: [WRITEUP.md](WRITEUP.md)**
+
+![rand10k rendered by the CUDA renderer](images/rand10k.png)
+
+```sh
+cd saxpy  && make && ./cudaSaxpy
+cd scan   && make && ./cudaScan -m scan
+cd render && make && ./render -c rand10k
+```
+
+The checker scripts also need the CUDA 12 runtime for the reference binaries; see the writeup.
+
+---
+
+The original assignment handout follows.
+
 # Assignment 3: A Simple CUDA Renderer
 
 **Due: Thursday Oct 30, 11:59PM PST**
